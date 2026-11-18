@@ -55,6 +55,10 @@ gap> ForAll(Tuples([0,1], 4), v -> ForAll([1..4], g ->
 >     ForAll(powers, e -> collectorCheck(coll, gens, v, [g,e]))));
 true
 
+# Conjugation also accepts a negative finite exponent in the accumulator.
+gap> collectorCheck(coll, gens, [0,-1,-1,1], [1,65]);
+true
+
 # Noncentral power tails of infinite order, again skipping generator 2.
 gap> coll := FromTheLeftCollector(4);;
 gap> SetRelativeOrder(coll, 1, 2); SetPower(coll, 1, [3,1]);
@@ -70,6 +74,27 @@ true
 gap> ForAll(powers, e -> collectorCheck(coll, gens, [1,257,-256,2],
 >     [1,e,2,-257,1,-e,3,e]));
 true
+
+# Conjugation adds 7*e to the third exponent and carries multiples of 5.
+gap> coll := FromTheLeftCollector(4);;
+gap> SetConjugate(coll, 2, 1, [2,1,3,1]);
+gap> SetRelativeOrder(coll, 3, 5); SetPower(coll, 3, [4,1]);
+gap> UpdatePolycyclicCollector(coll);
+gap> for e in [1000,-1000] do
+>     ev := [0,7,4,3];
+>     CollectPolycyclic(coll, ev, [1,e]); Print(ev, "\n");
+> od;
+[ 1000, 7, 4, 1403 ]
+[ -1000, 7, 4, -1397 ]
+
+# Unreduced finite entries on either side of a moved generator.
+gap> coll := FromTheLeftCollector(5);;
+gap> SetRelativeOrder(coll, 2, 5); SetRelativeOrder(coll, 5, 5);
+gap> SetConjugate(coll, 3, 1, [3,1,4,1]); UpdatePolycyclicCollector(coll);
+gap> ev := [0,-1,1,0,0];; CollectWordOrFail(coll, ev, [1,1]);; ev;
+[ 1, 4, 1, 1, 0 ]
+gap> ev := [0,0,1,0,6];; CollectWordOrFail(coll, ev, [1,64]);; ev;
+[ 64, 0, 1, 64, 1 ]
 
 # Relative order one leaves only the power tail, even for negative exponents.
 gap> coll := FromTheLeftCollector(4);;
@@ -151,6 +176,13 @@ gap> coll![PC_INVERSECONJUGATES] := [,[[2,-1,3,1]]];;
 gap> ev := [0,-1,0];;
 gap> CollectPolycyclic(coll, ev, [1,64]); ev;
 [ 64, -1, 64 ]
+
+# An inconsistent presentation can have an empty conjugate relation.
+gap> coll := FromTheLeftCollector(2);;
+gap> SetRelativeOrder(coll, 1, 2); SetConjugate(coll, -2, 1, []);
+gap> UpdatePolycyclicCollector(coll);
+gap> ev := [0,-1];; CollectWordOrFail(coll, ev, [1,1]);; ev;
+[ 1, 0 ]
 
 #@fi
 gap> STOP_TEST("collector-recursive.tst");

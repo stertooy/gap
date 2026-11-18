@@ -13,13 +13,8 @@
 **  The recursive path follows V. Gebhardt, J. Symbolic Computation 34
 **  (2002), 213-228, doi:10.1006/jsco.2002.0559.
 **
-**  This code (in particular the function "CollectPolycyc") is used exclusively by
-**  the polycyclic package. So in an ideal world, we'd turn it into a kernel
-**  extensions that is shipped with polycyclic. However, doing so could lead to a
-**  significant number of people not being able to use polycyclic (as they would
-**  not know how to compile a kernel extension). And polycyclic is a very central
-**  package upon which tons of other packages depend... so for now, we leave this
-**  code here.
+**  Keeping this collector in the kernel lets users run the Polycyclic package
+**  without compiling a separate kernel extension.
 */
 
 #include "objcftl.h"
@@ -28,6 +23,7 @@
 #include "bool.h"
 #include "error.h"
 #include "gapstate.h"
+#include "gaputils.h"
 #include "gvars.h"
 #include "integer.h"
 #include "modules.h"
@@ -81,6 +77,13 @@ static inline Obj FastAInvInt(Obj x)
     return AInvInt(x);
 }
 
+static inline Obj HalfExponent(Obj exponent)
+{
+    if (IS_INTOBJ(exponent))
+        return INTOBJ_INT(INT_INTOBJ(exponent) / 2);
+    return QuoInt(exponent, INTOBJ_INT(2));
+}
+
 #define IS_INT_ZERO( n )  ((n) == INTOBJ_INT(0))
 
 #define GET_COMMUTE( g )  INT_INTOBJ(ELM_PLIST(commute,(g)))
@@ -90,11 +93,10 @@ static inline Obj FastAInvInt(Obj x)
 #define GET_IPOWER( g )   ( ((g) <= LEN_PLIST(ipow)) ? \
                             ELM_PLIST( ipow, (g) ) : (Obj)0 )
 
-#define GET_CONJ(h, g) ConjugateEntry(conj, h, g)
-#define GET_ICONJ(h, g) ConjugateEntry(iconj, h, g)
-
 /* Recursive calls use only stack entries above their caller's top. */
 #define PUSH_STACK(word, exponent) do { \
+    if (LEN_PLIST(word) == 0) \
+        break; \
     st++; \
     GROW_PLIST(wst, st); \
     GROW_PLIST(west, st); \
@@ -108,16 +110,19 @@ static inline Obj FastAInvInt(Obj x)
 
 /* Do not retain temporary words after their collection has finished. */
 #define POP_STACK() do { \
-    SET_ELM_PLIST(wst, st, (Obj)0); \
-    SET_ELM_PLIST(west, st, (Obj)0); \
-    SET_ELM_PLIST(sst, st, (Obj)0); \
-    SET_ELM_PLIST(est, st, (Obj)0); \
+    SET_ELM_PLIST_RAW(wst, st, 0); \
+    SET_ELM_PLIST_RAW(west, st, 0); \
+    SET_ELM_PLIST_RAW(est, st, 0); \
     st--; \
 } while (0)
 
 /* Delay squaring until its temporary words pay off on small collections. */
 #define WORD_POWER_CUTOFF 256
 
+static BOOL UseWordPower(Obj exponent)
+{
+    return !IS_INTOBJ(exponent) || INT_INTOBJ(exponent) > WORD_POWER_CUTOFF;
+}
 
 static void AddIn(Obj list, Obj w, Obj e)
 {
@@ -167,12 +172,9 @@ static ALWAYS_INLINE Obj ReduceExponent(Obj pcp, Obj list, Int g, Obj *exponent)
     return relation;
 }
 
-/* In an abelian suffix, accumulate powers and then reduce their carries. */
-static void CollectAbelianWordPower(Obj pcp, Obj list, Obj word, Obj exponent)
+static void ReduceAbelianSuffix(Obj pcp, Obj list, Int first)
 {
     Int last = LEN_PLIST(CONST_ADDR_OBJ(pcp)[PC_EXPONENTS]);
-    Int first = INT_INTOBJ(ELM_PLIST(word, 1));
-    AddIn(list, word, exponent);
     for (Int h = first; h <= last; h++) {
         if (IS_INT_ZERO(ELM_PLIST(list, h)))
             continue;
@@ -183,6 +185,13 @@ static void CollectAbelianWordPower(Obj pcp, Obj list, Obj word, Obj exponent)
     }
 }
 
+/* In an abelian suffix, accumulate powers and then reduce their carries. */
+static void CollectAbelianWordPower(Obj pcp, Obj list, Obj word, Obj exponent)
+{
+    AddIn(list, word, exponent);
+    ReduceAbelianSuffix(pcp, list, INT_INTOBJ(ELM_PLIST(word, 1)));
+}
+
 static void CollectPolycycInternal(Obj pcp, Obj list, Obj word, Int bottom);
 
 static Obj NewExponentVector(Int ngens)
@@ -190,14 +199,15 @@ static Obj NewExponentVector(Int ngens)
     Obj vector = NEW_PLIST(T_PLIST, ngens);
     SET_LEN_PLIST(vector, ngens);
     for (Int i = 1; i <= ngens; i++)
-        SET_ELM_PLIST(vector, i, INTOBJ_INT(0));
+        SET_ELM_PLIST_RAW(vector, i, INTOBJ_INT(0));
+    CHANGED_BAG(vector);
     return vector;
 }
 
-static Obj WordFromExponentVector(Obj vector, Int first, Int ngens)
+static Obj WordFromExponentVector(Obj vector, Int first, Int last)
 {
     Int len = 0;
-    for (Int i = first; i <= ngens; i++) {
+    for (Int i = first; i <= last; i++) {
         if (!IS_INT_ZERO(ELM_PLIST(vector, i)))
             len += 2;
     }
@@ -205,14 +215,15 @@ static Obj WordFromExponentVector(Obj vector, Int first, Int ngens)
     Obj word = NEW_PLIST(T_PLIST, len);
     SET_LEN_PLIST(word, len);
     Int pos = 1;
-    for (Int i = first; i <= ngens; i++) {
+    for (Int i = first; i <= last; i++) {
         Obj exponent = ELM_PLIST(vector, i);
         if (!IS_INT_ZERO(exponent)) {
-            SET_ELM_PLIST(word, pos, INTOBJ_INT(i));
-            SET_ELM_PLIST(word, pos + 1, exponent);
+            SET_ELM_PLIST_RAW(word, pos, INTOBJ_INT(i));
+            SET_ELM_PLIST_RAW(word, pos + 1, exponent);
             pos += 2;
         }
     }
+    CHANGED_BAG(word);
     return word;
 }
 
@@ -232,8 +243,7 @@ static void CollectWordPowerInto(Obj pcp, Obj list, Obj word, Obj exponent,
         return;
     }
 
-    if (IS_INTOBJ(exponent) &&
-        INT_INTOBJ(exponent) <= WORD_POWER_CUTOFF) {
+    if (!UseWordPower(exponent)) {
         Int count = INT_INTOBJ(exponent);
         for (Int i = 0; i < count; i++)
             CollectPolycycInternal(pcp, list, word, bottom);
@@ -244,19 +254,18 @@ static void CollectWordPowerInto(Obj pcp, Obj list, Obj word, Obj exponent,
     Obj base = NewExponentVector(ngens);
     CollectPolycycInternal(pcp, base, word, bottom);
 
-    Obj power = exponent;
-    while (!IS_INT_ZERO(power)) {
+    for (;;) {
         Obj baseWord = WordFromExponentVector(base, 1, ngens);
         if (LEN_PLIST(baseWord) == 0)
             return;
-        if (IS_ODD_INT(power)) {
+        if (IS_ODD_INT(exponent)) {
             CollectPolycycInternal(pcp, list, baseWord, bottom);
         }
 
-        power = QuoInt(power, INTOBJ_INT(2));
-        if (!IS_INT_ZERO(power)) {
-            CollectPolycycInternal(pcp, base, baseWord, bottom);
-        }
+        exponent = HalfExponent(exponent);
+        if (IS_INT_ZERO(exponent))
+            return;
+        CollectPolycycInternal(pcp, base, baseWord, bottom);
     }
 }
 
@@ -311,11 +320,24 @@ static Obj ApplyAutomorphism(Obj pcp, Obj input, Obj images, Obj inverseImages,
         else {
             word = h <= last ? ELM_PLIST(inverseImages, h)
                              : ELM_PLIST(igens, h);
+            if (!word) {
+                /* A supplied vector can contain a negative finite exponent.
+                   Its normal form uses only the available images. */
+                Obj normal = NormalFormPower(pcp, input, INTOBJ_INT(1), bottom);
+                return ApplyAutomorphism(pcp, normal, images, inverseImages,
+                                         last, bottom);
+            }
             exponent = FastAInvInt(exponent);
         }
         CollectWordPowerInto(pcp, result, word, exponent, bottom);
     }
     return WordFromExponentVector(result, 1, ngens);
+}
+
+static BOOL IsGeneratorWord(Obj word, Int g, Int exponent)
+{
+    return LEN_PLIST(word) == 2 && ELM_PLIST(word, 1) == INTOBJ_INT(g) &&
+           ELM_PLIST(word, 2) == INTOBJ_INT(exponent);
 }
 
 static Obj ConjugatePostfix(Obj pcp, Obj postfix, Int g, Obj exponent,
@@ -347,16 +369,17 @@ static Obj ConjugatePostfix(Obj pcp, Obj postfix, Int g, Obj exponent,
 
     for (Int h = g + 1; h <= last; h++) {
         Obj word = ConjugateEntry(imageTable, h, g);
-        SET_ELM_PLIST(images, h,
-                      word != (Obj)0 ? word : ELM_PLIST(gens, h));
+        SET_ELM_PLIST_RAW(images, h, word ? word : ELM_PLIST(gens, h));
         /* Gebhardt, Notation 4.4: inverses only for infinite-order factors. */
         if (h > LEN_PLIST(orders) || ELM_PLIST(orders, h) == (Obj)0) {
             Obj inverseWord = ConjugateEntry(inverseImageTable, h, g);
-            SET_ELM_PLIST(inverseImages, h,
-                          inverseWord != (Obj)0 ? inverseWord
-                                                : ELM_PLIST(igens, h));
+            SET_ELM_PLIST_RAW(inverseImages, h,
+                              inverseWord ? inverseWord : ELM_PLIST(igens, h));
         }
     }
+
+    CHANGED_BAG(images);
+    CHANGED_BAG(inverseImages);
 
     /* Alternate the tables; their word entries remain read-only. */
     Obj squaredImages = NEW_PLIST(T_PLIST, last);
@@ -365,49 +388,34 @@ static Obj ConjugatePostfix(Obj pcp, Obj postfix, Int g, Obj exponent,
     SET_LEN_PLIST(squaredInverseImages, last);
 
     Obj result = postfix;
-    while (!IS_INT_ZERO(power)) {
+    for (;;) {
         if (IS_ODD_INT(power)) {
             result = ApplyAutomorphism(pcp, result, images, inverseImages,
                                        last, bottom);
         }
 
-        power = QuoInt(power, INTOBJ_INT(2));
-        if (!IS_INT_ZERO(power)) {
-            BOOL isIdentity = 1;
-            for (Int h = g + 1; h <= last; h++) {
-                Obj image = ApplyAutomorphism(
-                    pcp, ELM_PLIST(images, h), images, inverseImages,
-                    last, bottom);
-                SET_ELM_PLIST(squaredImages, h, image);
-                if (isIdentity &&
-                    (LEN_PLIST(image) != 2 ||
-                     ELM_PLIST(image, 1) != INTOBJ_INT(h) ||
-                     ELM_PLIST(image, 2) != INTOBJ_INT(1)))
-                    isIdentity = 0;
+        power = HalfExponent(power);
+        if (IS_INT_ZERO(power))
+            break;
+        BOOL isIdentity = 1;
+        for (Int h = g + 1; h <= last; h++) {
+            Obj image = ApplyAutomorphism(pcp, ELM_PLIST(images, h), images,
+                                          inverseImages, last, bottom);
+            SET_ELM_PLIST(squaredImages, h, image);
+            isIdentity = isIdentity && IsGeneratorWord(image, h, 1);
 
-                if (ELM_PLIST(inverseImages, h) != (Obj)0) {
-                    image = ApplyAutomorphism(
-                        pcp, ELM_PLIST(inverseImages, h), images, inverseImages,
-                        last, bottom);
-                    SET_ELM_PLIST(squaredInverseImages, h, image);
-                    /* Inverse tables may disagree during confluence checks. */
-                    if (isIdentity &&
-                        (LEN_PLIST(image) != 2 ||
-                         ELM_PLIST(image, 1) != INTOBJ_INT(h) ||
-                         ELM_PLIST(image, 2) != INTOBJ_INT(-1)))
-                        isIdentity = 0;
-                }
+            if (ELM_PLIST(inverseImages, h) != (Obj)0) {
+                image = ApplyAutomorphism(pcp, ELM_PLIST(inverseImages, h),
+                                          images, inverseImages, last, bottom);
+                SET_ELM_PLIST(squaredInverseImages, h, image);
+                /* Inverse tables may disagree during confluence checks. */
+                isIdentity = isIdentity && IsGeneratorWord(image, h, -1);
             }
-            /* Higher powers of the identity need no further collection. */
-            if (isIdentity)
-                break;
-            Obj oldImages = images;
-            images = squaredImages;
-            squaredImages = oldImages;
-            oldImages = inverseImages;
-            inverseImages = squaredInverseImages;
-            squaredInverseImages = oldImages;
         }
+        if (isIdentity)
+            break;
+        SWAP(Obj, images, squaredImages);
+        SWAP(Obj, inverseImages, squaredInverseImages);
     }
     return result;
 }
@@ -421,28 +429,12 @@ static BOOL UseHigherConjugates(Obj exponent, Int width)
     return value >= cutoff || value <= -cutoff;
 }
 
-static BOOL UseWordPower(Obj exponent)
-{
-    return !IS_INTOBJ(exponent) ||
-           INT_INTOBJ(exponent) > WORD_POWER_CUTOFF;
-}
-
 /* Keep repeated-squaring temporaries out of the ordinary collection loop. */
 static NOINLINE void CollectLargeGeneratorPower(Obj pcp, Obj list, Int g,
                                                Obj exponent, Int last,
                                                Int bottom)
 {
     /* Gebhardt, Algorithm 4.10. */
-    Int ngens = INT_INTOBJ(CONST_ADDR_OBJ(pcp)[PC_NUMBER_OF_GENERATORS]);
-
-    BOOL hasMovedPart = 0;
-    for (Int h = g + 1; h <= last; h++) {
-        if (!IS_INT_ZERO(ELM_PLIST(list, h))) {
-            hasMovedPart = 1;
-            break;
-        }
-    }
-
     Obj combined;
     C_SUM_FIA(combined, ELM_PLIST(list, g), exponent);
 
@@ -450,23 +442,27 @@ static NOINLINE void CollectLargeGeneratorPower(Obj pcp, Obj list, Int g,
     Obj relationExponent;
     Obj relation = ReduceExponent(pcp, list, g, &relationExponent);
 
-    if (!hasMovedPart && relation == (Obj)0)
+    /* Above PC_COMMUTE[g] the suffix commutes with every generator from g on. */
+    Int first = g + 1;
+    while (first <= last && IS_INT_ZERO(ELM_PLIST(list, first)))
+        first++;
+    if (first > last && !relation)
         return;
-
-    /* Only materialize the suffix when conjugation or a carry needs it. */
-    Obj postfix = WordFromExponentVector(list, g + 1, ngens);
-    Obj image = hasMovedPart
-                    ? ConjugatePostfix(pcp, postfix, g, exponent, last, bottom)
-                    : postfix;
-
-    for (Int h = g + 1; h <= ngens; h++)
-        SET_ELM_PLIST(list, h, INTOBJ_INT(0));
+    ReduceAbelianSuffix(pcp, list, last + 1);
+    Obj image = 0;
+    if (first <= last) {
+        Obj postfix = WordFromExponentVector(list, first, last);
+        image = ConjugatePostfix(pcp, postfix, g, exponent, last, bottom);
+        for (Int h = first; h <= last; h++)
+            SET_ELM_PLIST(list, h, INTOBJ_INT(0));
+    }
 
     /* The power carry precedes the conjugated suffix. */
     if (relation != (Obj)0)
         CollectWordPowerInto(pcp, list, relation, relationExponent, bottom);
 
-    CollectPolycycInternal(pcp, list, image, bottom);
+    if (image)
+        CollectPolycycInternal(pcp, list, image, bottom);
 }
 
 static void CollectPolycycInternal(Obj pcp, Obj list, Obj word, Int bottom)
@@ -487,44 +483,39 @@ static void CollectPolycycInternal(Obj pcp, Obj list, Obj word, Int bottom)
     Obj est = EXPONENT_STACK;
 
     Obj conj = 0, iconj = 0;
-    Int st;
-    Int g, syl, h, hh;
-    Obj e, ge, mge, we, s, t;
-    Obj w, x = (Obj)0, y = (Obj)0;
+    Int st = bottom;
+    Int g, syl, last;
+    Obj e, ge, mge, we, s;
+    Obj w, x, y;
 
-    if (LEN_PLIST(word) == 0)
-        return;
-
-    st = bottom;
     PUSH_STACK(word, INTOBJ_INT(1));
 
     while (st > bottom) {
         w = ELM_PLIST(wst, st);
         syl = INT_INTOBJ(ELM_PLIST(sst, st));
-        if (IS_INT_ZERO(ELM_PLIST(est, st)))
+        e = ELM_PLIST(est, st);
+        if (IS_INT_ZERO(e))
             goto unwind_stack;
         g = INT_INTOBJ(ELM_PLIST(w, syl));
+        last = GET_COMMUTE(g);
 
         if (st > bottom + 1 && syl == 1) {
             we = ELM_PLIST(west, st);
-            if (UseWordPower(we) && g != GET_COMMUTE(g)) {
+            if (g == last) {
+                CollectAbelianWordPower(pcp, list, w, we);
+                POP_STACK();
+                goto unwind_stack;
+            }
+            if (UseWordPower(we)) {
                 w = NormalFormPower(pcp, w, we, st);
-                if (LEN_PLIST(w) == 0) {
-                    POP_STACK();
-                    goto unwind_stack;
-                }
-                SET_ELM_PLIST(wst, st, w);
-                SET_ELM_PLIST(west, st, INTOBJ_INT(1));
-                SET_ELM_PLIST(sst, st, INTOBJ_INT(1));
-                SET_ELM_PLIST(est, st, ELM_PLIST(w, 2));
-                syl = 1;
-                g = INT_INTOBJ(ELM_PLIST(w, 1));
+                POP_STACK();
+                PUSH_STACK(w, INTOBJ_INT(1));
+                goto unwind_stack;
             }
         }
 
-        e = ELM_PLIST(est, st);
         if ((s = GET_EXPONENT(g)) != (Obj)0 && IS_NEG_INT(e) &&
-            g != GET_COMMUTE(g)) {
+            g != last) {
             /* Finite factors have no inverse-conjugation tables. Rewrite
                g^e = g^r (g^-m)^q, with 0 <= r < m; see
                https://github.com/gap-packages/polycyclic/pull/197. */
@@ -544,97 +535,59 @@ static void CollectPolycycInternal(Obj pcp, Obj list, Obj word, Int bottom)
             goto unwind_stack;
         }
 
-        if (st > bottom + 1 && syl == 1 && g == GET_COMMUTE(g)) {
-            e = ELM_PLIST(west, st);
-            CollectAbelianWordPower(pcp, list, w, e);
-            POP_STACK();
-        }
-        else if (g != GET_COMMUTE(g) &&
-                 UseHigherConjugates(ELM_PLIST(est, st), ngens - g)) {
-            e = ELM_PLIST(est, st);
+        if (g != last && UseHigherConjugates(e, ngens - g)) {
             SET_ELM_PLIST(est, st, INTOBJ_INT(0));
-            CollectLargeGeneratorPower(pcp, list, g, e, GET_COMMUTE(g), st);
+            CollectLargeGeneratorPower(pcp, list, g, e, last, st);
         }
         else {
-            if (g == GET_COMMUTE(g)) {
+            if (g == last) {
                 s = ELM_PLIST(list, g);
-                t = ELM_PLIST(est, st);
-                C_SUM_FIA(ge, s, t);
+                C_SUM_FIA(ge, s, e);
                 SET_ELM_PLIST(est, st, INTOBJ_INT(0));
             }
+            else if (IS_POS_INT(e)) {
+                SET_ELM_PLIST(est, st, DecInt(e));
+                conj = CONST_ADDR_OBJ(pcp)[PC_CONJUGATES];
+                iconj = CONST_ADDR_OBJ(pcp)[PC_INVERSECONJUGATES];
+                ge = IncInt(ELM_PLIST(list, g));
+            }
             else {
-                e = ELM_PLIST(est, st);
-
-                if (IS_POS_INT(e)) {
-                    e = DecInt(e);
-                    SET_ELM_PLIST(est, st, e);
-                    conj = CONST_ADDR_OBJ(pcp)[PC_CONJUGATES];
-                    iconj = CONST_ADDR_OBJ(pcp)[PC_INVERSECONJUGATES];
-
-                    ge = IncInt(ELM_PLIST(list, g));
-                }
-                else {
-                    e = IncInt(e);
-                    SET_ELM_PLIST(est, st, e);
-                    conj = CONST_ADDR_OBJ(pcp)[PC_CONJUGATESINVERSE];
-                    iconj =
-                        CONST_ADDR_OBJ(pcp)[PC_INVERSECONJUGATESINVERSE];
-
-                    ge = DecInt(ELM_PLIST(list, g));
-                }
+                SET_ELM_PLIST(est, st, IncInt(e));
+                conj = CONST_ADDR_OBJ(pcp)[PC_CONJUGATESINVERSE];
+                iconj = CONST_ADDR_OBJ(pcp)[PC_INVERSECONJUGATESINVERSE];
+                ge = DecInt(ELM_PLIST(list, g));
             }
             SET_ELM_PLIST(list, g, ge);
 
             y = ReduceExponent(pcp, list, g, &ge);
 
-            hh = h = GET_COMMUTE(g);
-
-            for (; h > g; h--) {
-                e = ELM_PLIST(list, h);
-                if (!IS_INT_ZERO(e)) {
-                    if (IS_POS_INT(e)) {
-                        if (GET_CONJ(h, g))
-                            break;
-                    }
-                    else {
-                        if (GET_ICONJ(h, g))
-                            break;
-                    }
+            Int first = g + 1;
+            if (!y) {
+                Int h;
+                for (h = first; h <= last; h++) {
+                    e = ELM_PLIST(list, h);
+                    if (!IS_INT_ZERO(e) &&
+                        ConjugateEntry(IS_POS_INT(e) ? conj : iconj, h, g))
+                        break;
                 }
+                if (h > last)
+                    goto unwind_stack;
+                /* Fixed syllables can stay in place if none need reduction. */
+                if (g >= LEN_PLIST(exp))
+                    first = h;
             }
-
-            if (h > g || y != (Obj)0)
-                for (; hh > h; hh--) {
-                    e = ELM_PLIST(list, hh);
-                    if (!IS_INT_ZERO(e)) {
-                        SET_ELM_PLIST(list, hh, INTOBJ_INT(0));
-
-                        if (IS_POS_INT(e)) {
-                            x = ELM_PLIST(gens, hh);
-                        }
-                        else {
-                            x = ELM_PLIST(igens, hh);
-                            e = FastAInvInt(e);
-                        }
-
-                        PUSH_STACK(x, e);
-                    }
-                }
-
-            for (; h > g; h--) {
+            for (Int h = last; h >= first; h--) {
                 e = ELM_PLIST(list, h);
-                if (!IS_INT_ZERO(e)) {
-                    SET_ELM_PLIST(list, h, INTOBJ_INT(0));
-
-                    x = IS_POS_INT(e) ? GET_CONJ(h, g) : GET_ICONJ(h, g);
-
-                    if (x == (Obj)0)
-                        x = IS_POS_INT(e) ? ELM_PLIST(gens, h)
-                                          : ELM_PLIST(igens, h);
-                    if (IS_NEG_INT(e))
-                        e = FastAInvInt(e);
-                    PUSH_STACK(x, e);
-                }
+                if (IS_INT_ZERO(e))
+                    continue;
+                SET_ELM_PLIST(list, h, INTOBJ_INT(0));
+                x = ConjugateEntry(IS_POS_INT(e) ? conj : iconj, h, g);
+                if (x == (Obj)0)
+                    x = IS_POS_INT(e) ? ELM_PLIST(gens, h)
+                                      : ELM_PLIST(igens, h);
+                if (IS_NEG_INT(e))
+                    e = FastAInvInt(e);
+                PUSH_STACK(x, e);
             }
 
             if (y != (Obj)0)
@@ -647,12 +600,12 @@ static void CollectPolycycInternal(Obj pcp, Obj list, Obj word, Int bottom)
             syl = INT_INTOBJ(ELM_PLIST(sst, st));
             syl += 2;
             if (syl > LEN_PLIST(w)) {
-                we = DecInt(ELM_PLIST(west, st));
-                if (we == INTOBJ_INT(0)) {
+                we = ELM_PLIST(west, st);
+                if (we == INTOBJ_INT(1)) {
                     POP_STACK();
                 }
                 else {
-                    SET_ELM_PLIST(west, st, we);
+                    SET_ELM_PLIST(west, st, DecInt(we));
                     SET_ELM_PLIST(sst, st, INTOBJ_INT(1));
                     SET_ELM_PLIST(est, st, ELM_PLIST(w, 2));
                 }
@@ -665,7 +618,7 @@ static void CollectPolycycInternal(Obj pcp, Obj list, Obj word, Int bottom)
     }
 }
 
-static Obj CollectPolycyc(Obj pcp, Obj list, Obj word)
+static Obj FuncCollectPolycyclic(Obj self, Obj pcp, Obj list, Obj word)
 {
     Int ngens =
         INT_INTOBJ(CONST_ADDR_OBJ(pcp)[PC_NUMBER_OF_GENERATORS]);
@@ -677,12 +630,6 @@ static Obj CollectPolycyc(Obj pcp, Obj list, Obj word)
         ErrorQuit("Length of word odd", 0, 0);
 
     CollectPolycycInternal(pcp, list, word, 0);
-    return (Obj)0;
-}
-
-static Obj FuncCollectPolycyclic(Obj self, Obj pcp, Obj list, Obj word)
-{
-    CollectPolycyc(pcp, list, word);
     return (Obj)0;
 }
 
