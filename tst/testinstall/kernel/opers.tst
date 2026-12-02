@@ -95,11 +95,51 @@ il')
 gap> TRUES_FLAGS(WITH_HIDDEN_IMPS_FLAGS(flags));
 [ 1, 2 ]
 
+# CLEAR_HIDDEN_IMP_CACHE and CLEAR_IMP_CACHE must reach the last slot of
+# their caches; flagsInLastSlot returns flags containing <P> that hash to it
+gap> flagsInLastSlot := function(P, len)
+>      local x, y, fl;
+>      for x in FILTERS do
+>        for y in FILTERS do
+>          fl := AND_FLAGS(AND_FLAGS(FLAGS_FILTER(P), FLAGS_FILTER(x)),
+>                          FLAGS_FILTER(y));
+>          if HASH_FLAGS(fl) mod len = len - 1 then return fl; fi;
+>        od;
+>      od;
+>      return fail;
+>    end;;
+gap> P := NewProperty("HiddenImpTestP", IsObject);;
+gap> Q := NewProperty("HiddenImpTestQ", IsObject);;
+gap> fl := flagsInLastSlot(P, 20003);;  # HIDDEN_IMPS_CACHE_LENGTH in src/opers.cc
+gap> FLAG1_FILTER(Q) in TRUES_FLAGS(WITH_HIDDEN_IMPS_FLAGS(fl));
+false
+gap> InstallHiddenTrueMethod(Q, P);
+gap> CLEAR_HIDDEN_IMP_CACHE(P);
+gap> FLAG1_FILTER(Q) in TRUES_FLAGS(WITH_HIDDEN_IMPS_FLAGS(fl));
+true
+
 #
 gap> WITH_IMPS_FLAGS(fail);
 Error, WITH_IMPS_FLAGS: <flags> must be a flags list (not the value 'fail')
 gap> TRUES_FLAGS(WITH_IMPS_FLAGS(flags));
 [ 1, 2 ]
+
+#
+gap> R := NewProperty("ImpTestR", IsObject);;
+gap> S := NewProperty("ImpTestS", IsObject);;
+gap> impsCacheLength := function()
+>      local len;
+>      atomic readonly IMPLICATIONS_SIMPLE do
+>        len := Length(WITH_IMPS_FLAGS_STAT()[1]) / 2;
+>      od;
+>      return len;
+>    end;;
+gap> fl := flagsInLastSlot(R, impsCacheLength());;
+gap> FLAG1_FILTER(S) in TRUES_FLAGS(WITH_IMPS_FLAGS(fl));
+false
+gap> InstallTrueMethod(S, R);
+gap> FLAG1_FILTER(S) in TRUES_FLAGS(WITH_IMPS_FLAGS(fl));
+true
 
 #
 gap> WITH_IMPS_FLAGS_STAT();;
@@ -277,6 +317,42 @@ r 7)
 gap> List([0..6], n -> EARLY_METHOD(oper, n));
 [ fail, function( l ) ... end, fail, fail, fail, fail, fail ]
 
+# attributes and properties call the early method before computing the type
+# of an internal object, which would mark this list as dense; when it
+# declines, method dispatch does not call it again; a stored value bypasses it
+gap> calls := 0;;
+gap> early := function(val)
+>      return function(x)
+>        calls := calls + 1;
+>        if IS_PLIST_REP(x) then return val; fi;
+>        TryNextMethod();
+>      end;
+>    end;;
+gap> prop := NewProperty("prop", IsObject);;
+gap> attr := NewAttribute("attr", IsObject);;
+gap> mattr := NewAttribute("mattr", IsObject, "mutable");;
+gap> InstallMethod(prop, [IsObject], ReturnFalse);
+gap> InstallMethod(attr, [IsObject], x -> 17);
+gap> InstallMethod(mattr, [IsObject], x -> 17);
+gap> INSTALL_EARLY_METHOD(prop, early(true));
+gap> INSTALL_EARLY_METHOD(attr, early(42));
+gap> INSTALL_EARLY_METHOD(mattr, early(42));
+gap> G := Group((1,2));;
+gap> for f in [prop, attr, mattr] do
+>      l := List([1..3], IdentityMat);
+>      calls := 0;
+>      Print([f(l), TNAM_OBJ(l), calls], " ");
+>      calls := 0;
+>      Print([f(5), calls], " ");
+>      calls := 0;
+>      Print([f(G), calls], " ");
+>      calls := 0;
+>      Print([f(G), calls], "\n");
+>    od;
+[ true, "plain list", 1 ] [ false, 1 ] [ false, 1 ] [ false, 0 ]
+[ 42, "plain list", 1 ] [ 17, 1 ] [ 17, 1 ] [ 17, 0 ]
+[ 42, "plain list", 1 ] [ 17, 1 ] [ 17, 1 ] [ 17, 0 ]
+
 #
 gap> f:=SETTER_FUNCTION("foobar", IsPGroup);;
 gap> f(fail, false);
@@ -399,6 +475,19 @@ Error, `UntraceMethods' require at least one argument
 gap> UntraceMethods([ 1 ]);
 Error, UNTRACE_METHODS: <oper> must be an operation (not the integer 1)
 gap> UntraceMethods( [ IsCyclic ] );
+
+# NEW_TYPE calls COMPACT_TYPE_IDS when it runs out of type IDs
+#@if GAPInfo.KernelInfo.GC = "GASMAN"
+gap> fam := NewFamily("CompactTypeIDsFamily");;
+gap> limit := NEW_TYPE_ID_LIMIT;;
+gap> NEW_TYPE_ID_LIMIT := NEW_TYPE_NEXT_ID + 1;;
+gap> t := NewType(fam, IsObject);;
+gap> NEW_TYPE_ID_LIMIT := limit;;
+gap> TypeObj(())![POS_NUMB_TYPE] < t![POS_NUMB_TYPE];
+true
+gap> Size(Group((1,2)));
+2
+#@fi
 
 #
 gap> STOP_TEST("kernel/opers.tst");

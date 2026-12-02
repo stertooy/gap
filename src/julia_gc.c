@@ -32,12 +32,10 @@
 
 #include "config.h"
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
-#include <unistd.h>
 
 #include <julia.h>
 #include <julia_gcext.h>
@@ -67,8 +65,11 @@
 // should not be enabled by default.
 // #define VALIDATE_MARKING
 
-// if DISABLE_STACK_SCAN is defined, all stack scanning is disabled
-// #define DISABLE_STACK_SCAN
+// if DISABLE_STACK_SCAN is defined, all stack scanning is disabled; precise
+// mode does so, since its GC frames take the place of the scan
+#ifdef GAP_ENABLE_PRECISE_GC
+#define DISABLE_STACK_SCAN
+#endif
 
 // if USE_GAP_INSIDE_JULIA is defined, then some hacks which are needed
 // to make julia-inside-gap work are disabled. This is mainly for use in
@@ -260,11 +261,11 @@ static inline int JMarkTyped(jl_ptls_t ptls, void * obj, jl_datatype_t * ty)
 }
 
 // Return whether `v` is never freed, as indicated by bits in its header:
-// it lives in a system or package image, or (since Julia 1.15) was
+// it lives in a system or package image, or (since Julia 1.14) was
 // allocated by `jl_gc_permobj`.
 static inline int IsPermanentObj(jl_value_t * v)
 {
-#if JULIA_VERSION_MAJOR == 1 && JULIA_VERSION_MINOR < 15
+#if JULIA_VERSION_MAJOR == 1 && JULIA_VERSION_MINOR < 14
     return jl_astaggedvalue(v)->bits.in_image;
 #else
     return jl_astaggedvalue(v)->bits.perm;
